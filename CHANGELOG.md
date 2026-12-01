@@ -15,7 +15,12 @@ Started at 2.3.0. For 2.2.0 and earlier, see the annotated tags and `git log`.
 - `update.health` declares the conditions a device checks before it commits a
   new slot (units, commands, default route, settle and deadline times).
   `stone bundle` carries it into `bundle.json`; `stone validate` rejects a
-  `health` with no condition or a `deadline_seconds` outside 30 to 3600. A
+  `health` with no condition, a `deadline_seconds` outside 30 to 3600 or less
+  than 30 above `settle_seconds`, more than 16 units or 16 commands, a unit
+  name outside letters, digits and `: - _ . @ \`, longer than 255 characters
+  or starting with `@`, or a template unit with no
+  instance (`getty@.service`, `getty@`), including one that only an overlay
+  introduces. avocadoctl applies the same bounds on the device. A
   device whose avocadoctl predates the gate ignores it, so the first update to
   a gated avocadoctl is ungated. See `docs/update-health.md`.
 - `update.fallback` states that a board has no loader-level recovery from a

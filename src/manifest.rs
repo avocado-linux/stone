@@ -133,6 +133,43 @@ pub struct Update {
 
 const HEALTH_DEADLINE_MIN: u32 = 30;
 const HEALTH_DEADLINE_MAX: u32 = 3600;
+/// Commands run one after another in each check; avocadoctl enforces the same
+/// bound on the device.
+const HEALTH_COMMANDS_MAX: usize = 16;
+/// Units are probed one after another in each check, like commands; avocadoctl
+/// enforces the same bound.
+const HEALTH_UNITS_MAX: usize = 16;
+/// Least time between the settle delay and the deadline, one command limit on
+/// the device, so the first check can run; avocadoctl enforces the same bound.
+const HEALTH_WINDOW_MIN: u32 = 30;
+
+/// Longest unit name systemd accepts.
+const UNIT_NAME_MAX_BYTES: usize = 255;
+
+/// The unit-name rule avocadoctl applies too: letters, digits and
+/// `: - _ . @ \` (the backslash for systemd-escaped names), at most 255
+/// characters, a prefix before any `@`, and an `@` followed by an instance. `getty@.service` and `getty@` name the template,
+/// whose state systemctl cannot report, so the condition could never hold.
+fn check_unit_name(unit: &str) -> Result<(), &'static str> {
+    let charset_ok = !unit.is_empty()
+        && unit
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_' | '.' | '@' | '\\'));
+    if !charset_ok {
+        return Err("is not a valid unit name: use letters, digits and : - _ . @ \\");
+    }
+    // systemd's UNIT_NAME_MAX is 256 bytes with the terminating NUL.
+    if unit.len() > UNIT_NAME_MAX_BYTES {
+        return Err("is longer than 255 characters, which systemd refuses");
+    }
+    if unit.starts_with('@') {
+        return Err("has no unit prefix before '@'");
+    }
+    if unit.ends_with('@') || unit.contains("@.") {
+        return Err("is a template unit without an instance");
+    }
+    Ok(())
+}
 
 fn default_settle_seconds() -> u32 {
     10
@@ -177,20 +214,31 @@ impl Health {
                 self.deadline_seconds, HEALTH_DEADLINE_MIN, HEALTH_DEADLINE_MAX
             ));
         }
-        if self.settle_seconds >= self.deadline_seconds {
+        // Both durations count from the start of the device's gate, so the
+        // first check after the settle delay needs one command limit to run.
+        if self.deadline_seconds.saturating_sub(self.settle_seconds) < HEALTH_WINDOW_MIN {
             return Err(format!(
-                "health.settle_seconds {} must be less than health.deadline_seconds {}",
-                self.settle_seconds, self.deadline_seconds
+                "health.deadline_seconds {} must be at least {HEALTH_WINDOW_MIN} more than \
+                 health.settle_seconds {}",
+                self.deadline_seconds, self.settle_seconds
             ));
         }
-        for unit in &self.units {
-            let ok = !unit.is_empty()
-                && unit.chars().all(|c| {
-                    c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_' | '.' | '@' | '\\')
-                });
-            if !ok {
-                return Err(format!("health unit '{unit}' is not a valid unit name"));
+        if self.units.len() > HEALTH_UNITS_MAX {
+            return Err(format!(
+                "health.units has {} entries: at most {HEALTH_UNITS_MAX} are allowed",
+                self.units.len()
+            ));
+        }
+        for (i, unit) in self.units.iter().enumerate() {
+            if let Err(why) = check_unit_name(unit) {
+                return Err(format!("health.units[{i}] '{unit}' {why}"));
             }
+        }
+        if self.commands.len() > HEALTH_COMMANDS_MAX {
+            return Err(format!(
+                "health.commands has {} entries: at most {HEALTH_COMMANDS_MAX} are allowed",
+                self.commands.len()
+            ));
         }
         for (i, cmd) in self.commands.iter().enumerate() {
             if cmd.first().is_none_or(|prog| prog.is_empty()) {
@@ -2493,7 +2541,7 @@ mod tests {
         }
         for ok in [30, 3600] {
             let u = health_with(&format!(
-                r#"{{"units": ["a.service"], "deadline_seconds": {ok}}}"#
+                r#"{{"units": ["a.service"], "settle_seconds": 0, "deadline_seconds": {ok}}}"#
             ))
             .unwrap();
             assert_eq!(u.health.unwrap().deadline_seconds, ok);
@@ -2501,25 +2549,135 @@ mod tests {
     }
 
     #[test]
-    fn health_manifest_settle_must_be_below_deadline() {
+    fn health_manifest_settle_must_leave_30_seconds_before_the_deadline() {
         let err = health_with(
-            r#"{"units": ["a.service"], "settle_seconds": 60, "deadline_seconds": 60}"#,
+            r#"{"units": ["a.service"], "settle_seconds": 271, "deadline_seconds": 300}"#,
         )
         .unwrap_err();
         assert!(
-            err.contains("settle_seconds") && err.contains("deadline_seconds"),
+            err.contains("settle_seconds")
+                && err.contains("deadline_seconds")
+                && err.contains("30"),
             "{err}"
         );
-        let u = health_with(r#"{"units": ["a.service"], "settle_seconds": 0}"#).unwrap();
-        assert_eq!(u.health.unwrap().settle_seconds, 0);
+        let u = health_with(
+            r#"{"units": ["a.service"], "settle_seconds": 270, "deadline_seconds": 300}"#,
+        )
+        .unwrap();
+        assert_eq!(u.health.unwrap().settle_seconds, 270);
+    }
+
+    fn units_health(units: &[&str]) -> Health {
+        Health {
+            units: units.iter().map(|u| u.to_string()).collect(),
+            commands: vec![],
+            network: HealthNetwork::None,
+            settle_seconds: 10,
+            deadline_seconds: 300,
+        }
+    }
+
+    #[test]
+    fn health_manifest_more_than_16_units_is_rejected_naming_the_key() {
+        assert!(units_health(&["a.service"; 16]).validate().is_ok());
+        let err = units_health(&["a.service"; 17]).validate().unwrap_err();
+        assert!(err.contains("health.units") && err.contains("16"), "{err}");
+    }
+
+    /// The unit-name table avocadoctl tests too: both validators apply one rule.
+    const UNIT_NAMES_OK: &[&str] = &[
+        "a.service",
+        "getty@tty1.service",
+        "getty@tty1",
+        r"dev-disk-by\x2dlabel-data.device",
+        "-.mount",
+        "sys-fs:x_y.mount",
+    ];
+    const UNIT_NAMES_REFUSED: &[&str] = &[
+        "",
+        "getty@.service",
+        "getty@.socket",
+        "getty@",
+        "a/b.service",
+        "a b.service",
+        "a\tb.service",
+        "a+b.service",
+        "x;y",
+        "\u{e9}.service",
+        "@tty1.service",
+        "@",
+    ];
+
+    #[test]
+    fn health_manifest_unit_name_longer_than_255_characters_is_rejected_naming_it() {
+        let longest = format!("{}.service", "a".repeat(255 - ".service".len()));
+        assert!(units_health(&[&longest]).validate().is_ok());
+        let too_long = format!("{}.service", "a".repeat(256 - ".service".len()));
+        let err = units_health(&[&too_long]).validate().unwrap_err();
+        assert!(
+            err.contains("health.units[0]") && err.contains(&too_long),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn health_manifest_unit_name_table_matches_avocadoctl() {
+        for ok in UNIT_NAMES_OK {
+            assert!(units_health(&[ok]).validate().is_ok(), "{ok:?} refused");
+        }
+        for bad in UNIT_NAMES_REFUSED {
+            let err = units_health(&["fine.service", bad]).validate().unwrap_err();
+            assert!(err.contains("health.units[1]"), "{bad:?}: {err}");
+        }
     }
 
     #[test]
     fn health_manifest_bad_unit_names_are_rejected() {
         for bad in ["a b.service", "../x.service", ""] {
             let err = health_with(&format!(r#"{{"units": ["{bad}"]}}"#)).unwrap_err();
-            assert!(err.contains(&format!("unit '{bad}'")), "{err}");
+            assert!(err.contains(&format!("'{bad}'")), "{err}");
         }
+    }
+
+    #[test]
+    fn health_manifest_template_unit_without_an_instance_is_rejected() {
+        let err = health_with(r#"{"units": ["getty@.service"]}"#).unwrap_err();
+        assert!(
+            err.contains("getty@.service") && err.contains("instance"),
+            "{err}"
+        );
+        assert!(health_with(r#"{"units": ["getty@tty1.service"]}"#).is_ok());
+    }
+
+    #[test]
+    fn health_manifest_more_than_16_commands_is_rejected_naming_the_key() {
+        let cmds = |n: usize| vec![r#"["/bin/true"]"#; n].join(", ");
+        assert!(health_with(&format!(r#"{{"commands": [{}]}}"#, cmds(16))).is_ok());
+        let err = health_with(&format!(r#"{{"commands": [{}]}}"#, cmds(17))).unwrap_err();
+        assert!(
+            err.contains("health.commands") && err.contains("16"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn health_manifest_overlay_with_a_bad_deadline_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let base_path = dir.path().join("base.json");
+        let overlay_path = dir.path().join("overlay.json");
+        std::fs::write(&base_path, health_manifest("")).unwrap();
+        std::fs::write(
+            &overlay_path,
+            r#"{"update": {"health": {"units": ["a.service"], "deadline_seconds": 5}}}"#,
+        )
+        .unwrap();
+
+        let err = Manifest::from_file_with_overlays(&base_path, &[overlay_path]).unwrap_err();
+
+        assert!(
+            err.contains("invalid update section") && err.contains("deadline_seconds"),
+            "{err}"
+        );
     }
 
     #[test]

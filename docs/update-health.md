@@ -22,8 +22,16 @@ Bounds, enforced by `stone validate` and `stone bundle`:
 - At least one of `units`, `commands` or `network` must declare a condition.
   A `health` that declares none is refused with `health declares no condition`.
 - `deadline_seconds` must be between 30 and 3600.
-- `settle_seconds` must be less than `deadline_seconds`.
-- Each unit name may use only letters, digits and `: - _ . @`.
+- `deadline_seconds` must be at least 30 more than `settle_seconds`: both count
+  from the start of the device's gate, so the first check needs that window.
+- At most 16 units and at most 16 commands.
+- Each unit name may use only letters, digits and `: - _ . @ \` (the
+  backslash is for systemd-escaped names such as `dev-disk-by\x2dlabel-data.device`).
+  A name is at most 255 characters and does not start with `@`. avocadoctl
+  applies the same rule on the device.
+- A template unit with no instance, such as `getty@.service` or `getty@`
+  (which systemd reads as `getty@.service`), is refused: the device cannot
+  report its state, so the condition could never hold.
 - Each command must start with a non-empty program.
 - Unknown keys are rejected.
 
