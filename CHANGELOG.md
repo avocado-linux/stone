@@ -10,6 +10,18 @@ Started at 2.3.0. For 2.2.0 and earlier, see the annotated tags and `git log`.
 
 ## [Unreleased]
 
+### Added
+
+- `update.health` declares the conditions a device checks before it commits a
+  new slot (units, commands, default route, settle and deadline times).
+  `stone bundle` carries it into `bundle.json`; `stone validate` rejects a
+  `health` with no condition or a `deadline_seconds` outside 30 to 3600. A
+  device whose avocadoctl predates the gate ignores it, so the first update to
+  a gated avocadoctl is ungated. See `docs/update-health.md`.
+- `update.fallback` states that a board has no loader-level recovery from a
+  slot that does not boot. It is not carried to the device; `stone bundle`
+  prints a warning with the reason.
+
 ## [2.6.0] - 2026-11-11
 
 ### Changed
