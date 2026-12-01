@@ -710,6 +710,19 @@ fn generate_bundle_json(
                 .map_err(|e| format!("Failed to serialize commit: {e}"))?;
         }
 
+        // The device evaluates `health` after boot. `fallback` is a build-time
+        // statement only and is deliberately never written to the bundle.
+        if let Some(health) = &update.health {
+            update_section["health"] = serde_json::to_value(health)
+                .map_err(|e| format!("Failed to serialize health: {e}"))?;
+        }
+        if let Some(fallback) = &update.fallback {
+            log_warning(&format!(
+                "no automatic recovery from a slot that does not boot: {}",
+                fallback.reason
+            ));
+        }
+
         bundle["update"] = update_section;
     }
 
@@ -1025,5 +1038,59 @@ mod commit_tests {
         })).unwrap();
         let bundle = generate_bundle_json(&manifest, &[], "b", None, &HashMap::new()).unwrap();
         assert!(bundle["update"].get("commit").is_none(), "{bundle}");
+    }
+}
+
+#[cfg(test)]
+mod health_tests {
+    use super::*;
+
+    fn bundle_for(update_extra: serde_json::Value) -> serde_json::Value {
+        let mut update = serde_json::json!({
+            "slot_detection": { "type": "command", "command": ["x"] },
+            "os_artifacts": {},
+            "activate": []
+        });
+        for (k, v) in update_extra.as_object().unwrap() {
+            update[k] = v.clone();
+        }
+        let manifest: Manifest = serde_json::from_value(serde_json::json!({
+            "runtime": { "platform": "p", "architecture": "arm64" },
+            "storage_devices": {},
+            "update": update
+        }))
+        .expect("minimal manifest");
+        generate_bundle_json(&manifest, &[], "b", None, &HashMap::new()).unwrap()
+    }
+
+    #[test]
+    fn health_bundle_carries_health_with_defaults() {
+        let bundle = bundle_for(serde_json::json!({
+            "health": {
+                "units": ["avocadoctl.service"],
+                "commands": [["/usr/bin/true"]],
+                "network": "default-route"
+            }
+        }));
+        let golden: serde_json::Value = serde_json::from_str(
+            r#"{"units":["avocadoctl.service"],"commands":[["/usr/bin/true"]],"network":"default-route","settle_seconds":10,"deadline_seconds":300}"#,
+        )
+        .unwrap();
+        assert_eq!(bundle["update"]["health"], golden, "{bundle}");
+    }
+
+    #[test]
+    fn health_bundle_absent_health_emits_no_key() {
+        let bundle = bundle_for(serde_json::json!({}));
+        assert!(bundle["update"].get("health").is_none(), "{bundle}");
+    }
+
+    #[test]
+    fn health_bundle_never_carries_fallback() {
+        let bundle = bundle_for(serde_json::json!({
+            "fallback": { "mode": "none", "reason": "bootloader has no retry counter" }
+        }));
+        assert!(bundle["update"].get("fallback").is_none(), "{bundle}");
+        assert!(!bundle.to_string().contains("fallback"), "{bundle}");
     }
 }
