@@ -185,9 +185,9 @@ impl Health {
         }
         for unit in &self.units {
             let ok = !unit.is_empty()
-                && unit
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_' | '.' | '@'));
+                && unit.chars().all(|c| {
+                    c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_' | '.' | '@' | '\\')
+                });
             if !ok {
                 return Err(format!("health unit '{unit}' is not a valid unit name"));
             }
@@ -2520,6 +2520,15 @@ mod tests {
             let err = health_with(&format!(r#"{{"units": ["{bad}"]}}"#)).unwrap_err();
             assert!(err.contains(&format!("unit '{bad}'")), "{err}");
         }
+    }
+
+    #[test]
+    fn health_manifest_systemd_escaped_unit_name_is_accepted() {
+        let h = health_with(r#"{"units": ["dev-disk-by\\x2dlabel-data.device"]}"#).unwrap();
+        assert_eq!(
+            h.health.unwrap().units,
+            vec![r"dev-disk-by\x2dlabel-data.device"]
+        );
     }
 
     #[test]
