@@ -245,3 +245,151 @@ fn test_bundle_is_byte_reproducible() {
     let second = bundle(&temp_dir.path().join("two"));
     assert!(first == second, "two bundles of the same inputs differ");
 }
+
+// --- update.health / update.fallback, through the command line ---
+
+/// A manifest with the one-file `update` section the health tests need, plus
+/// whatever `extra` adds to `update`.
+fn health_cli_manifest(dir: &std::path::Path, extra: serde_json::Value) -> std::path::PathBuf {
+    fs::write(dir.join("os-release"), OS_RELEASE).unwrap();
+    fs::write(dir.join("rootfs.img"), b"rootfs payload").unwrap();
+    let mut update = serde_json::json!({
+        "slot_detection": {"type": "command", "command": ["x"]},
+        "os_artifacts": {
+            "rootfs": {"image_key": "rootfs", "slot_partitions": ["rootfs_a", "rootfs_b"]}
+        },
+        "activate": []
+    });
+    update
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    let manifest = serde_json::json!({
+        "runtime": {"platform": "linux", "architecture": "x86_64"},
+        "storage_devices": {"main": {
+            "out": "disk.img", "devpath": "/dev/sda",
+            "images": {"rootfs": "rootfs.img"}, "partitions": []
+        }},
+        "update": update
+    });
+    let path = dir.join("manifest.json");
+    fs::write(&path, manifest.to_string()).unwrap();
+    path
+}
+
+fn health_cli_validate(
+    dir: &std::path::Path,
+    manifest: &std::path::Path,
+) -> assert_cmd::assert::Assert {
+    Command::cargo_bin("stone")
+        .unwrap()
+        .args([
+            "validate",
+            "-m",
+            &manifest.to_string_lossy(),
+            "-i",
+            &dir.to_string_lossy(),
+        ])
+        .assert()
+}
+
+fn health_cli_bundle(
+    dir: &std::path::Path,
+    manifest: &std::path::Path,
+) -> (assert_cmd::assert::Assert, std::path::PathBuf) {
+    let build_dir = dir.join("_build");
+    let output = dir.join("os-bundle.aos");
+    let assert = Command::cargo_bin("stone")
+        .unwrap()
+        .args([
+            "bundle",
+            "-m",
+            &manifest.to_string_lossy(),
+            "--os-release",
+            &dir.join("os-release").to_string_lossy(),
+            "-i",
+            &dir.to_string_lossy(),
+            "-o",
+            &output.to_string_lossy(),
+            "--build-dir",
+            &build_dir.to_string_lossy(),
+        ])
+        .assert();
+    (assert, build_dir)
+}
+
+#[test]
+fn health_cli_validate_rejects_deadline_below_minimum() {
+    let temp_dir = TempDir::new().unwrap();
+    let manifest = health_cli_manifest(
+        temp_dir.path(),
+        serde_json::json!({"health": {"units": ["a.service"], "deadline_seconds": 5}}),
+    );
+    health_cli_validate(temp_dir.path(), &manifest)
+        .failure()
+        .stdout(predicates::str::contains("deadline_seconds"));
+}
+
+#[test]
+fn health_cli_validate_rejects_health_without_condition() {
+    let temp_dir = TempDir::new().unwrap();
+    let manifest = health_cli_manifest(
+        temp_dir.path(),
+        serde_json::json!({"health": {"settle_seconds": 5}}),
+    );
+    health_cli_validate(temp_dir.path(), &manifest)
+        .failure()
+        .stdout(predicates::str::contains("no condition"));
+}
+
+#[test]
+fn health_cli_validate_accepts_valid_health() {
+    let temp_dir = TempDir::new().unwrap();
+    let manifest = health_cli_manifest(
+        temp_dir.path(),
+        serde_json::json!({"health": {"units": ["a.service"]}}),
+    );
+    health_cli_validate(temp_dir.path(), &manifest).success();
+}
+
+#[test]
+fn health_cli_bundle_writes_health_golden_object() {
+    let temp_dir = TempDir::new().unwrap();
+    let manifest = health_cli_manifest(
+        temp_dir.path(),
+        serde_json::json!({"health": {
+            "units": ["avocadoctl.service"],
+            "commands": [["/usr/bin/true"]],
+            "network": "default-route"
+        }}),
+    );
+    let (assert, build_dir) = health_cli_bundle(temp_dir.path(), &manifest);
+    assert.success();
+
+    let bundle_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(build_dir.join("bundle.json")).unwrap()).unwrap();
+    let golden: serde_json::Value = serde_json::from_str(
+        r#"{"units":["avocadoctl.service"],"commands":[["/usr/bin/true"]],"network":"default-route","settle_seconds":10,"deadline_seconds":300}"#,
+    )
+    .unwrap();
+    assert_eq!(bundle_json["update"]["health"], golden, "{bundle_json}");
+}
+
+#[test]
+fn health_cli_bundle_warns_on_fallback_none_and_does_not_carry_it() {
+    let temp_dir = TempDir::new().unwrap();
+    let manifest = health_cli_manifest(
+        temp_dir.path(),
+        serde_json::json!({"fallback": {
+            "mode": "none", "reason": "bootloader has no retry counter"
+        }}),
+    );
+    let (assert, build_dir) = health_cli_bundle(temp_dir.path(), &manifest);
+    assert.success().stdout(
+        predicates::str::contains("no automatic recovery from a slot that does not boot")
+            .and(predicates::str::contains("bootloader has no retry counter")),
+    );
+
+    let bundle_json = fs::read_to_string(build_dir.join("bundle.json")).unwrap();
+    assert!(!bundle_json.contains("fallback"), "{bundle_json}");
+}

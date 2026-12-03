@@ -107,7 +107,9 @@ pub struct Manifest {
 
 // --- Update section: declares how OS artifacts map to A/B slots for OTA ---
 
+// Unknown keys are refused so a misspelled `health` cannot be dropped silently.
 #[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Update {
     pub slot_detection: SlotDetection,
     pub os_artifacts: std::collections::BTreeMap<String, OsArtifactRef>,
@@ -123,6 +125,166 @@ pub struct Update {
     /// writer -- and a healthy OS still rolls back when its tries run out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<SlotActions>,
+    /// Conditions the device checks before it commits a freshly booted slot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<Health>,
+    /// States that the board has no loader-level fallback, with the reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<Fallback>,
+}
+
+const HEALTH_DEADLINE_MIN: u32 = 30;
+const HEALTH_DEADLINE_MAX: u32 = 3600;
+/// Commands run one after another in each check; avocadoctl enforces the same
+/// bound on the device.
+const HEALTH_COMMANDS_MAX: usize = 16;
+/// Units are probed one after another in each check, like commands; avocadoctl
+/// enforces the same bound.
+const HEALTH_UNITS_MAX: usize = 16;
+/// Least time between the settle delay and the deadline, one command limit on
+/// the device, so the first check can run; avocadoctl enforces the same bound.
+const HEALTH_WINDOW_MIN: u32 = 30;
+
+/// Longest unit name systemd accepts.
+const UNIT_NAME_MAX_BYTES: usize = 255;
+
+/// The unit-name rule avocadoctl applies too: letters, digits and
+/// `: - _ . @ \` (the backslash for systemd-escaped names), at most 255
+/// characters, a prefix before any `@`, and an `@` followed by an instance. `getty@.service` and `getty@` name the template,
+/// whose state systemctl cannot report, so the condition could never hold.
+fn check_unit_name(unit: &str) -> Result<(), &'static str> {
+    let charset_ok = !unit.is_empty()
+        && unit
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_' | '.' | '@' | '\\'));
+    if !charset_ok {
+        return Err("is not a valid unit name: use letters, digits and : - _ . @ \\");
+    }
+    // systemd's UNIT_NAME_MAX is 256 bytes with the terminating NUL.
+    if unit.len() > UNIT_NAME_MAX_BYTES {
+        return Err("is longer than 255 characters, which systemd refuses");
+    }
+    if unit.starts_with('@') {
+        return Err("has no unit prefix before '@'");
+    }
+    if unit.ends_with('@') || unit.contains("@.") {
+        return Err("is a template unit without an instance");
+    }
+    Ok(())
+}
+
+fn default_settle_seconds() -> u32 {
+    10
+}
+
+fn default_deadline_seconds() -> u32 {
+    300
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HealthNetwork {
+    #[default]
+    None,
+    DefaultRoute,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Health {
+    #[serde(default)]
+    pub units: Vec<String>,
+    #[serde(default)]
+    pub commands: Vec<Vec<String>>,
+    #[serde(default)]
+    pub network: HealthNetwork,
+    #[serde(default = "default_settle_seconds")]
+    pub settle_seconds: u32,
+    #[serde(default = "default_deadline_seconds")]
+    pub deadline_seconds: u32,
+}
+
+impl Health {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.units.is_empty() && self.commands.is_empty() && self.network == HealthNetwork::None
+        {
+            return Err("health declares no condition: set units, commands or network".to_string());
+        }
+        if !(HEALTH_DEADLINE_MIN..=HEALTH_DEADLINE_MAX).contains(&self.deadline_seconds) {
+            return Err(format!(
+                "health.deadline_seconds {} is out of range: must be between {} and {}",
+                self.deadline_seconds, HEALTH_DEADLINE_MIN, HEALTH_DEADLINE_MAX
+            ));
+        }
+        // Both durations count from the start of the device's gate, so the
+        // first check after the settle delay needs one command limit to run.
+        if self.deadline_seconds.saturating_sub(self.settle_seconds) < HEALTH_WINDOW_MIN {
+            return Err(format!(
+                "health.deadline_seconds {} must be at least {HEALTH_WINDOW_MIN} more than \
+                 health.settle_seconds {}",
+                self.deadline_seconds, self.settle_seconds
+            ));
+        }
+        if self.units.len() > HEALTH_UNITS_MAX {
+            return Err(format!(
+                "health.units has {} entries: at most {HEALTH_UNITS_MAX} are allowed",
+                self.units.len()
+            ));
+        }
+        for (i, unit) in self.units.iter().enumerate() {
+            if let Err(why) = check_unit_name(unit) {
+                return Err(format!("health.units[{i}] '{unit}' {why}"));
+            }
+        }
+        if self.commands.len() > HEALTH_COMMANDS_MAX {
+            return Err(format!(
+                "health.commands has {} entries: at most {HEALTH_COMMANDS_MAX} are allowed",
+                self.commands.len()
+            ));
+        }
+        for (i, cmd) in self.commands.iter().enumerate() {
+            if cmd.first().is_none_or(|prog| prog.is_empty()) {
+                return Err(format!(
+                    "health.commands[{i}] must start with a non-empty program"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FallbackMode {
+    None,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Fallback {
+    pub mode: FallbackMode,
+    pub reason: String,
+}
+
+impl Fallback {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.reason.trim().is_empty() {
+            return Err("fallback.reason must state why the board has no fallback".to_string());
+        }
+        Ok(())
+    }
+}
+
+impl Update {
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(h) = &self.health {
+            h.validate()?;
+        }
+        if let Some(f) = &self.fallback {
+            f.validate()?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -513,6 +675,14 @@ pub fn resolve_partition_size_bytes(
 }
 
 impl Manifest {
+    /// Validate the `update` section's `health` and `fallback` declarations.
+    pub fn validate_update(&self) -> Result<(), String> {
+        match &self.update {
+            Some(u) => u.validate(),
+            None => Ok(()),
+        }
+    }
+
     pub fn from_file(path: &std::path::Path) -> Result<Self, String> {
         let content = std::fs::read_to_string(path)
             .map_err(|e| format!("Failed to read manifest file '{}': {}", path.display(), e))?;
@@ -522,6 +692,13 @@ impl Manifest {
         manifest.validate_partitions().map_err(|e| {
             format!(
                 "Manifest '{}' has invalid partition layout: {}",
+                path.display(),
+                e
+            )
+        })?;
+        manifest.validate_update().map_err(|e| {
+            format!(
+                "Manifest '{}' has an invalid update section: {}",
                 path.display(),
                 e
             )
@@ -661,6 +838,14 @@ impl Manifest {
         manifest.validate_partitions().map_err(|e| {
             format!(
                 "Merged manifest (base '{}' + {} overlay(s)) has invalid partition layout: {}",
+                base_path.display(),
+                overlay_paths.len(),
+                e
+            )
+        })?;
+        manifest.validate_update().map_err(|e| {
+            format!(
+                "Merged manifest (base '{}' + {} overlay(s)) has an invalid update section: {}",
                 base_path.display(),
                 overlay_paths.len(),
                 e
@@ -2256,5 +2441,304 @@ mod tests {
         std::fs::write(&path, "{ not json").unwrap();
         let err = Manifest::from_file(&path).unwrap_err();
         assert!(!err.contains("[ERROR]"), "log_error owns the prefix: {err}");
+    }
+
+    // --- Update health / fallback declaration ---
+
+    fn health_manifest(extra: &str) -> String {
+        format!(
+            r#"{{
+            "runtime": {{"platform": "p", "architecture": "a"}},
+            "storage_devices": {{}},
+            "update": {{
+                "slot_detection": {{"type": "command", "command": ["x"]}},
+                "os_artifacts": {{}},
+                "activate": {{"type": "command", "command": ["x"]}}
+                {extra}
+            }}
+        }}"#
+        )
+    }
+
+    fn health_load(extra: &str) -> Result<Update, String> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.json");
+        std::fs::write(&path, health_manifest(extra)).unwrap();
+        Manifest::from_file(&path).map(|m| m.update.unwrap())
+    }
+
+    fn health_with(body: &str) -> Result<Update, String> {
+        health_load(&format!(r#", "health": {body}"#))
+    }
+
+    fn fallback_with(body: &str) -> Result<Update, String> {
+        health_load(&format!(r#", "fallback": {body}"#))
+    }
+
+    #[test]
+    fn health_manifest_full_object_keeps_values() {
+        let u = health_with(
+            r#"{"units": ["a.service"], "commands": [["/bin/true", "x"]],
+                "network": "default-route", "settle_seconds": 15, "deadline_seconds": 120}"#,
+        )
+        .unwrap();
+        let h = u.health.unwrap();
+        assert_eq!(h.units, vec!["a.service"]);
+        assert_eq!(
+            h.commands,
+            vec![vec!["/bin/true".to_string(), "x".to_string()]]
+        );
+        assert_eq!(h.network, HealthNetwork::DefaultRoute);
+        assert_eq!(h.settle_seconds, 15);
+        assert_eq!(h.deadline_seconds, 120);
+    }
+
+    #[test]
+    fn health_manifest_units_only_takes_defaults() {
+        let h = health_with(r#"{"units": ["a.service"]}"#)
+            .unwrap()
+            .health
+            .unwrap();
+        assert_eq!(h.network, HealthNetwork::None);
+        assert_eq!(h.settle_seconds, 10);
+        assert_eq!(h.deadline_seconds, 300);
+        let written = serde_json::to_value(&h).unwrap();
+        assert_eq!(written["settle_seconds"], 10);
+        assert_eq!(written["deadline_seconds"], 300);
+    }
+
+    #[test]
+    fn health_manifest_absent_is_none() {
+        let u = health_load("").unwrap();
+        assert!(u.health.is_none());
+        assert!(u.fallback.is_none());
+    }
+
+    #[test]
+    fn health_manifest_unknown_key_is_rejected() {
+        let err = health_with(r#"{"units": ["a.service"], "deadlin_seconds": 5}"#).unwrap_err();
+        assert!(err.contains("deadlin_seconds"), "{err}");
+    }
+
+    #[test]
+    fn update_misspelled_health_key_is_rejected() {
+        // A dropped `heath` would leave the device committing on the build ID
+        // alone while the author believes the gate is on.
+        let err = health_load(r#", "heath": {"units": ["a.service"]}"#).unwrap_err();
+        assert!(err.contains("heath"), "{err}");
+    }
+
+    #[test]
+    fn update_correctly_spelled_health_key_parses() {
+        let u = health_load(r#", "health": {"units": ["a.service"]}"#).unwrap();
+        assert_eq!(u.health.unwrap().units, vec!["a.service"]);
+    }
+
+    #[test]
+    fn health_manifest_no_condition_is_rejected() {
+        for body in [
+            r#"{}"#,
+            r#"{"units": [], "commands": [], "network": "none"}"#,
+        ] {
+            let err = health_with(body).unwrap_err();
+            assert!(err.contains("no condition"), "{err}");
+        }
+    }
+
+    #[test]
+    fn health_manifest_deadline_bounds() {
+        for bad in [29, 3601] {
+            let err = health_with(&format!(
+                r#"{{"units": ["a.service"], "deadline_seconds": {bad}}}"#
+            ))
+            .unwrap_err();
+            assert!(err.contains("deadline_seconds"), "{err}");
+            assert!(err.contains("30") && err.contains("3600"), "{err}");
+        }
+        for ok in [30, 3600] {
+            let u = health_with(&format!(
+                r#"{{"units": ["a.service"], "settle_seconds": 0, "deadline_seconds": {ok}}}"#
+            ))
+            .unwrap();
+            assert_eq!(u.health.unwrap().deadline_seconds, ok);
+        }
+    }
+
+    #[test]
+    fn health_manifest_settle_must_leave_30_seconds_before_the_deadline() {
+        let err = health_with(
+            r#"{"units": ["a.service"], "settle_seconds": 271, "deadline_seconds": 300}"#,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("settle_seconds")
+                && err.contains("deadline_seconds")
+                && err.contains("30"),
+            "{err}"
+        );
+        let u = health_with(
+            r#"{"units": ["a.service"], "settle_seconds": 270, "deadline_seconds": 300}"#,
+        )
+        .unwrap();
+        assert_eq!(u.health.unwrap().settle_seconds, 270);
+    }
+
+    fn units_health(units: &[&str]) -> Health {
+        Health {
+            units: units.iter().map(|u| u.to_string()).collect(),
+            commands: vec![],
+            network: HealthNetwork::None,
+            settle_seconds: 10,
+            deadline_seconds: 300,
+        }
+    }
+
+    #[test]
+    fn health_manifest_more_than_16_units_is_rejected_naming_the_key() {
+        assert!(units_health(&["a.service"; 16]).validate().is_ok());
+        let err = units_health(&["a.service"; 17]).validate().unwrap_err();
+        assert!(err.contains("health.units") && err.contains("16"), "{err}");
+    }
+
+    /// The unit-name table avocadoctl tests too: both validators apply one rule.
+    const UNIT_NAMES_OK: &[&str] = &[
+        "a.service",
+        "getty@tty1.service",
+        "getty@tty1",
+        r"dev-disk-by\x2dlabel-data.device",
+        "-.mount",
+        "sys-fs:x_y.mount",
+    ];
+    const UNIT_NAMES_REFUSED: &[&str] = &[
+        "",
+        "getty@.service",
+        "getty@.socket",
+        "getty@",
+        "a/b.service",
+        "a b.service",
+        "a\tb.service",
+        "a+b.service",
+        "x;y",
+        "\u{e9}.service",
+        "@tty1.service",
+        "@",
+    ];
+
+    #[test]
+    fn health_manifest_unit_name_longer_than_255_characters_is_rejected_naming_it() {
+        let longest = format!("{}.service", "a".repeat(255 - ".service".len()));
+        assert!(units_health(&[&longest]).validate().is_ok());
+        let too_long = format!("{}.service", "a".repeat(256 - ".service".len()));
+        let err = units_health(&[&too_long]).validate().unwrap_err();
+        assert!(
+            err.contains("health.units[0]") && err.contains(&too_long),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn health_manifest_unit_name_table_matches_avocadoctl() {
+        for ok in UNIT_NAMES_OK {
+            assert!(units_health(&[ok]).validate().is_ok(), "{ok:?} refused");
+        }
+        for bad in UNIT_NAMES_REFUSED {
+            let err = units_health(&["fine.service", bad]).validate().unwrap_err();
+            assert!(err.contains("health.units[1]"), "{bad:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn health_manifest_bad_unit_names_are_rejected() {
+        for bad in ["a b.service", "../x.service", ""] {
+            let err = health_with(&format!(r#"{{"units": ["{bad}"]}}"#)).unwrap_err();
+            assert!(err.contains(&format!("'{bad}'")), "{err}");
+        }
+    }
+
+    #[test]
+    fn health_manifest_template_unit_without_an_instance_is_rejected() {
+        let err = health_with(r#"{"units": ["getty@.service"]}"#).unwrap_err();
+        assert!(
+            err.contains("getty@.service") && err.contains("instance"),
+            "{err}"
+        );
+        assert!(health_with(r#"{"units": ["getty@tty1.service"]}"#).is_ok());
+    }
+
+    #[test]
+    fn health_manifest_more_than_16_commands_is_rejected_naming_the_key() {
+        let cmds = |n: usize| vec![r#"["/bin/true"]"#; n].join(", ");
+        assert!(health_with(&format!(r#"{{"commands": [{}]}}"#, cmds(16))).is_ok());
+        let err = health_with(&format!(r#"{{"commands": [{}]}}"#, cmds(17))).unwrap_err();
+        assert!(
+            err.contains("health.commands") && err.contains("16"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn health_manifest_overlay_with_a_bad_deadline_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let base_path = dir.path().join("base.json");
+        let overlay_path = dir.path().join("overlay.json");
+        std::fs::write(&base_path, health_manifest("")).unwrap();
+        std::fs::write(
+            &overlay_path,
+            r#"{"update": {"health": {"units": ["a.service"], "deadline_seconds": 5}}}"#,
+        )
+        .unwrap();
+
+        let err = Manifest::from_file_with_overlays(&base_path, &[overlay_path]).unwrap_err();
+
+        assert!(
+            err.contains("invalid update section") && err.contains("deadline_seconds"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn health_manifest_systemd_escaped_unit_name_is_accepted() {
+        let h = health_with(r#"{"units": ["dev-disk-by\\x2dlabel-data.device"]}"#).unwrap();
+        assert_eq!(
+            h.health.unwrap().units,
+            vec![r"dev-disk-by\x2dlabel-data.device"]
+        );
+    }
+
+    #[test]
+    fn health_manifest_empty_commands_are_rejected() {
+        for body in [r#"{"commands": [[]]}"#, r#"{"commands": [[""]]}"#] {
+            let err = health_with(body).unwrap_err();
+            assert!(err.contains("commands[0]"), "{err}");
+        }
+    }
+
+    #[test]
+    fn health_manifest_fallback_none_with_reason_loads() {
+        let u = fallback_with(r#"{"mode": "none", "reason": "bootloader has no retry counter"}"#)
+            .unwrap();
+        let f = u.fallback.unwrap();
+        assert_eq!(f.mode, FallbackMode::None);
+        assert_eq!(f.reason, "bootloader has no retry counter");
+    }
+
+    #[test]
+    fn health_manifest_fallback_reason_is_required() {
+        for body in [r#"{"mode": "none"}"#, r#"{"mode": "none", "reason": ""}"#] {
+            let err = fallback_with(body).unwrap_err();
+            assert!(err.contains("reason"), "{err}");
+        }
+    }
+
+    #[test]
+    fn health_manifest_fallback_other_mode_is_rejected() {
+        let err = fallback_with(r#"{"mode": "counter", "reason": "x"}"#).unwrap_err();
+        assert!(err.contains("none"), "{err}");
+    }
+
+    #[test]
+    fn health_manifest_fallback_unknown_key_is_rejected() {
+        let err = fallback_with(r#"{"mode": "none", "reason": "x", "why": "y"}"#).unwrap_err();
+        assert!(err.contains("why"), "{err}");
     }
 }
