@@ -107,7 +107,9 @@ pub struct Manifest {
 
 // --- Update section: declares how OS artifacts map to A/B slots for OTA ---
 
+// Unknown keys are refused so a misspelled `health` cannot be dropped silently.
 #[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Update {
     pub slot_detection: SlotDetection,
     pub os_artifacts: std::collections::BTreeMap<String, OsArtifactRef>,
@@ -2516,6 +2518,20 @@ mod tests {
     fn health_manifest_unknown_key_is_rejected() {
         let err = health_with(r#"{"units": ["a.service"], "deadlin_seconds": 5}"#).unwrap_err();
         assert!(err.contains("deadlin_seconds"), "{err}");
+    }
+
+    #[test]
+    fn update_misspelled_health_key_is_rejected() {
+        // A dropped `heath` would leave the device committing on the build ID
+        // alone while the author believes the gate is on.
+        let err = health_load(r#", "heath": {"units": ["a.service"]}"#).unwrap_err();
+        assert!(err.contains("heath"), "{err}");
+    }
+
+    #[test]
+    fn update_correctly_spelled_health_key_parses() {
+        let u = health_load(r#", "health": {"units": ["a.service"]}"#).unwrap();
+        assert_eq!(u.health.unwrap().units, vec!["a.service"]);
     }
 
     #[test]
