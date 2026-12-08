@@ -10,6 +10,8 @@ Started at 2.3.0. For 2.2.0 and earlier, see the annotated tags and `git log`.
 
 ## [Unreleased]
 
+## [2.7.0] - 2026-12-08
+
 ### Added
 
 - `update.health` declares the conditions a device checks before it commits a
@@ -26,6 +28,24 @@ Started at 2.3.0. For 2.2.0 and earlier, see the annotated tags and `git log`.
 - `update.fallback` states that a board has no loader-level recovery from a
   slot that does not boot. It is not carried to the device; `stone bundle`
   prints a warning with the reason.
+- Run `cargo audit` weekly and on pull requests and pushes to `main`.
+  [stone#41](https://github.com/avocado-linux/stone/pull/41)
+
+### Security
+
+- Update the following dependencies for RustSec advisories.
+  [stone#42](https://github.com/avocado-linux/stone/pull/42)
+  - `serde_json` 1.0.141 to 1.0.157 fixes `RUSTSEC-2026-0649` and `RUSTSEC-2026-0650`.
+  - `tar` 0.4.44 to 0.4.45 fixes `RUSTSEC-2026-0067` and `RUSTSEC-2026-0068`.
+  - `zstd` 0.13.3 to 0.13.4 fixes `RUSTSEC-2026-0391`.
+  - `zstd-safe` 7.2.4 to 7.4.0 fixes `RUSTSEC-2026-0398` and `RUSTSEC-2026-0403`,
+    and clears the other advisories in the `RUSTSEC-2026-0395` through
+    `RUSTSEC-2026-0406` range.
+  - `zstd-sys` 2.0.16+zstd.1.5.7 to 2.1.2+zstd.1.5.7 fixes `RUSTSEC-2026-0410`.
+  - `rustix` 1.0.8 to 1.1.6 fixes `RUSTSEC-2026-0486`.
+- Update `tar` 0.4.45 to 0.4.46 for `GHSA-3pv8-6f4r-ffg2` (PAX header
+  desynchronization).
+  [stone#43](https://github.com/avocado-linux/stone/pull/43)
 
 ## [2.6.0] - 2026-11-11
 
@@ -151,7 +171,8 @@ Started at 2.3.0. For 2.2.0 and earlier, see the annotated tags and `git log`.
   silently ignored — `expnd` for `expand` yields a non-expanding partition with no
   warning.
 
-[Unreleased]: https://github.com/avocado-linux/stone/compare/2.6.0...HEAD
+[Unreleased]: https://github.com/avocado-linux/stone/compare/2.7.0...HEAD
+[2.7.0]: https://github.com/avocado-linux/stone/compare/2.6.0...2.7.0
 [2.6.0]: https://github.com/avocado-linux/stone/compare/2.5.0...2.6.0
 [2.5.0]: https://github.com/avocado-linux/stone/compare/2.4.0...2.5.0
 [2.4.0]: https://github.com/avocado-linux/stone/compare/2.3.0...2.4.0
